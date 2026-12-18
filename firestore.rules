@@ -1,0 +1,874 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Core Auth & Primitive Helpers ---
+    function isSignedIn() {
+      return request.auth != null &&
+        request.auth.token.email_verified == true &&
+        request.auth.token.email is string;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 3 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+
+    function schoolPath(schoolId) {
+      return /databases/$(database)/documents/schools/$(schoolId);
+    }
+
+    function memberPath(schoolId, uid) {
+      return /databases/$(database)/documents/schools/$(schoolId)/members/$(uid);
+    }
+
+    function globalMembershipPath(uid) {
+      return /databases/$(database)/documents/school_memberships/$(uid);
+    }
+
+    function invitePath(schoolId, inviteCode) {
+      return /databases/$(database)/documents/schools/$(schoolId)/invites/$(inviteCode);
+    }
+
+    function delegationPath(schoolId, techUid) {
+      return /databases/$(database)/documents/schools/$(schoolId)/tech_delegations/$(techUid);
+    }
+
+    function catalogPath(schoolId) {
+      return /databases/$(database)/documents/schools/$(schoolId)/settings/academic_catalog;
+    }
+
+    function classPath(schoolId, classId) {
+      return /databases/$(database)/documents/schools/$(schoolId)/classes/$(classId);
+    }
+
+    function auditPath(schoolId, auditId) {
+      return /databases/$(database)/documents/schools/$(schoolId)/audit_logs/$(auditId);
+    }
+
+    function targetDocPath(schoolId, col, docId) {
+      return col == 'schools'
+        ? schoolPath(schoolId)
+        : /databases/$(database)/documents/schools/$(schoolId)/$(col)/$(docId);
+    }
+
+    // Single cached get() for active member lookup
+    function activeMemberDoc(schoolId) {
+      return get(memberPath(schoolId, request.auth.uid));
+    }
+
+    function isActiveMember(schoolId) {
+      let m = activeMemberDoc(schoolId);
+      return isSignedIn() &&
+        m != null &&
+        m.data.isActive == true &&
+        m.data.schoolId == schoolId;
+    }
+
+    function hasAnyRole(schoolId, allowedRoles) {
+      let m = activeMemberDoc(schoolId);
+      return isSignedIn() &&
+        m != null &&
+        m.data.isActive == true &&
+        m.data.schoolId == schoolId &&
+        m.data.role in allowedRoles;
+    }
+
+    function isPrincipal(schoolId)     { return hasAnyRole(schoolId, ['PRINCIPAL']); }
+    function isVicePrincipal(schoolId) { return hasAnyRole(schoolId, ['VICE_PRINCIPAL']); }
+    function isTeacher(schoolId)       { return hasAnyRole(schoolId, ['TEACHER']); }
+    function isAdminStaff(schoolId)    { return hasAnyRole(schoolId, ['ADMIN_STAFF']); }
+    function isAccountant(schoolId)    { return hasAnyRole(schoolId, ['ACCOUNTANT']); }
+    function isTechAdmin(schoolId)     { return hasAnyRole(schoolId, ['TECH_ADMIN']); }
+
+    // Time-bounded and scope-bounded Tech Admin delegation (never grants grades or finance by default)
+    function hasActiveTechDelegation(schoolId, scope) {
+      let d = get(delegationPath(schoolId, request.auth.uid));
+      return isTechAdmin(schoolId) &&
+        d != null &&
+        d.data.active == true &&
+        d.data.schoolId == schoolId &&
+        d.data.techUid == request.auth.uid &&
+        d.data.startsAt <= request.time &&
+        d.data.expiresAt > request.time &&
+        scope in d.data.allowedScopes;
+    }
+
+    function isValidVersionBump(data, old) {
+      return data.schoolId == old.schoolId &&
+        data.createdAt == old.createdAt &&
+        data.version is int && old.version is int &&
+        data.version == old.version + 1 &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    // Atomic audit verification: ensures the linked audit_logs doc is written in the SAME batch
+    // with matching actor, school, actionType, outcome, targetCollection, and targetId.
+    function hasMatchingAuditLog(schoolId, targetCol, targetId, auditId, allowedActions) {
+      let log = getAfter(auditPath(schoolId, auditId));
+      return isValidId(auditId) &&
+        log != null &&
+        log.data.schoolId == schoolId &&
+        log.data.actorUid == request.auth.uid &&
+        log.data.targetCollection == targetCol &&
+        log.data.targetId == targetId &&
+        log.data.actionType in allowedActions &&
+        log.data.outcome in ['SUCCESS', 'CONFLICT'] &&
+        log.data.timestamp is timestamp && log.data.timestamp <= request.time;
+    }
+
+    function isValidRole(role) {
+      return role in ['PRINCIPAL', 'VICE_PRINCIPAL', 'TEACHER', 'ADMIN_STAFF', 'ACCOUNTANT', 'TECH_ADMIN'];
+    }
+
+    function isValidNonPrincipalRole(role) {
+      return role in ['VICE_PRINCIPAL', 'TEACHER', 'ADMIN_STAFF', 'ACCOUNTANT', 'TECH_ADMIN'];
+    }
+
+    // Validates EVERY element of assignedClassIds (no non-strings, no duplicates, exists in school's academic_catalog)
+    function areValidAssignedClasses(schoolId, arr) {
+      return arr is list && (
+        arr.size() == 0 ||
+        (
+          arr.size() <= 20 &&
+          arr.toSet().size() == arr.size() &&
+          arr.hasOnly(get(catalogPath(schoolId)).data.classMap.keys())
+        )
+      );
+    }
+
+    // Validates EVERY element of assignedSubjects (no non-strings, no duplicates, exists in school's academic_catalog)
+    function areValidAssignedSubjects(schoolId, arr) {
+      return arr is list && (
+        arr.size() == 0 ||
+        (
+          arr.size() <= 20 &&
+          arr.toSet().size() == arr.size() &&
+          arr.hasOnly(get(catalogPath(schoolId)).data.subjectMap.keys())
+        )
+      );
+    }
+
+    function deleteAuditId(col, docId, data) {
+      let stamp = (col in ['invites', 'notifications']) ? data.createdAt : data.updatedAt;
+      return "del_" + col + "_" + docId + "_" + string(stamp.toMillis());
+    }
+
+    function hasDeleteAuditLog(schoolId, col, docId) {
+      let auditId = deleteAuditId(col, docId, existing());
+      let log = getAfter(auditPath(schoolId, auditId));
+      return isPrincipal(schoolId) &&
+        isValidId(auditId) &&
+        log != null &&
+        log.data.schoolId == schoolId &&
+        log.data.actorUid == request.auth.uid &&
+        log.data.targetCollection == col &&
+        log.data.targetId == docId &&
+        log.data.actionType == 'DELETE' &&
+        log.data.outcome == 'SUCCESS' &&
+        log.data.timestamp is timestamp && log.data.timestamp <= request.time;
+    }
+
+    // --- 1) Global User Membership Pointer (/school_memberships/{uid}) ---
+    match /school_memberships/{uid} {
+      allow get: if isSignedIn() && request.auth.uid == uid;
+      allow list: if false;
+
+      // Created ONLY atomically alongside /schools/{schoolId}/members/{uid}
+      allow create: if isSignedIn() &&
+        isValidId(uid) &&
+        request.auth.uid == uid &&
+        !exists(globalMembershipPath(uid)) &&
+        isValidId(incoming().schoolId) &&
+        incoming().uid == uid &&
+        incoming().isActive == true &&
+        isValidRole(incoming().role) &&
+        incoming().version == 1 &&
+        incoming().joinedAt is timestamp && incoming().joinedAt <= request.time &&
+        incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+        incoming().keys().hasAll(['uid', 'schoolId', 'role', 'isActive', 'version', 'joinedAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['uid', 'schoolId', 'role', 'isActive', 'email', 'displayName', 'version', 'joinedAt', 'updatedAt']) &&
+        getAfter(memberPath(incoming().schoolId, uid)).data.uid == uid &&
+        getAfter(memberPath(incoming().schoolId, uid)).data.schoolId == incoming().schoolId &&
+        getAfter(memberPath(incoming().schoolId, uid)).data.role == incoming().role &&
+        getAfter(memberPath(incoming().schoolId, uid)).data.isActive == true &&
+        getAfter(memberPath(incoming().schoolId, uid)).data.version == 1;
+
+      // Must be updated atomically WITH /schools/{schoolId}/members/{uid} (matched version + fields)
+      allow update: if isSignedIn() &&
+        isValidId(uid) &&
+        (isPrincipal(existing().schoolId) ||
+          (hasActiveTechDelegation(existing().schoolId, 'members_support') &&
+           existing().role != 'PRINCIPAL' && incoming().role == existing().role)) &&
+        incoming().uid == existing().uid &&
+        incoming().schoolId == existing().schoolId &&
+        incoming().joinedAt == existing().joinedAt &&
+        isValidRole(incoming().role) &&
+        incoming().isActive is bool &&
+        incoming().version is int && existing().version is int &&
+        incoming().version == existing().version + 1 &&
+        incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['role', 'isActive', 'version', 'updatedAt']) &&
+        getAfter(memberPath(existing().schoolId, uid)).data.schoolId == incoming().schoolId &&
+        getAfter(memberPath(existing().schoolId, uid)).data.role == incoming().role &&
+        getAfter(memberPath(existing().schoolId, uid)).data.isActive == incoming().isActive &&
+        getAfter(memberPath(existing().schoolId, uid)).data.version == incoming().version;
+
+      allow delete: if false;
+    }
+
+    function canUpdateSchoolSettings(schoolId) {
+      return (isPrincipal(schoolId) || hasActiveTechDelegation(schoolId, 'school_settings')) &&
+        incoming().activePrincipalCount == existing().activePrincipalCount &&
+        incoming().name is string && incoming().name.size() >= 3 && incoming().name.size() <= 100 &&
+        incoming().governorate is string && incoming().governorate.size() >= 2 && incoming().governorate.size() <= 50 &&
+        incoming().academicYear is string && incoming().academicYear.size() >= 4 && incoming().academicYear.size() <= 20 &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'governorate', 'academicYear', 'version', 'updatedAt', 'lastAuditId']) &&
+        hasMatchingAuditLog(schoolId, 'schools', schoolId, incoming().lastAuditId, ['UPDATE', 'DELEGATED_UPDATE']);
+    }
+
+    function canUpdateSchoolGovernance(schoolId) {
+      return isPrincipal(schoolId) &&
+        'governanceTargetUid' in incoming() &&
+        incoming().governanceTargetUid is string &&
+        isValidId(incoming().governanceTargetUid) &&
+        incoming().activePrincipalCount is int && incoming().activePrincipalCount >= 1 &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['activePrincipalCount', 'governanceTargetUid', 'version', 'updatedAt', 'lastAuditId']) &&
+        isValidGovernanceCountChange(schoolId, incoming().governanceTargetUid, incoming().activePrincipalCount, existing().activePrincipalCount) &&
+        hasMatchingAuditLog(schoolId, 'schools', schoolId, incoming().lastAuditId, ['UPDATE']);
+    }
+
+    function isValidGovernanceCountChange(schoolId, targetUid, newCount, oldCount) {
+      let beforeT = get(memberPath(schoolId, targetUid)).data;
+      let afterT = getAfter(memberPath(schoolId, targetUid)).data;
+      let wasP = beforeT.role == 'PRINCIPAL' && beforeT.isActive == true;
+      let nowP = afterT.role == 'PRINCIPAL' && afterT.isActive == true;
+      return (newCount == oldCount + 1 && !wasP && nowP) ||
+        (newCount == oldCount - 1 && oldCount > 1 && wasP && !nowP);
+    }
+
+    function isSyncedMemberUpdate(schoolId, uid) {
+      let gAfter = getAfter(globalMembershipPath(uid)).data;
+      let sBefore = get(schoolPath(schoolId)).data;
+      let sAfter = getAfter(schoolPath(schoolId)).data;
+      let wasP = existing().role == 'PRINCIPAL' && existing().isActive == true;
+      let nowP = incoming().role == 'PRINCIPAL' && incoming().isActive == true;
+      return gAfter.schoolId == incoming().schoolId &&
+        gAfter.role == incoming().role &&
+        gAfter.isActive == incoming().isActive &&
+        gAfter.version == incoming().version &&
+        (
+          (wasP == nowP && sAfter.activePrincipalCount == sBefore.activePrincipalCount) ||
+          (wasP && !nowP && sBefore.activePrincipalCount > 1 && sAfter.activePrincipalCount == sBefore.activePrincipalCount - 1) ||
+          (!wasP && nowP && sAfter.activePrincipalCount == sBefore.activePrincipalCount + 1)
+        );
+    }
+
+    // --- 2) School Tenant Root (/schools/{schoolId}) ---
+    match /schools/{schoolId} {
+      allow get: if isValidId(schoolId) && isActiveMember(schoolId);
+      allow list: if false;
+
+      // Atomic 3-doc bootstrap: schools/{schoolId} + members/{uid} (PRINCIPAL) + school_memberships/{uid}
+      allow create: if isSignedIn() &&
+        isValidId(schoolId) &&
+        !exists(schoolPath(schoolId)) &&
+        !exists(globalMembershipPath(request.auth.uid)) &&
+        incoming().schoolId == schoolId &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().name is string && incoming().name.size() >= 3 && incoming().name.size() <= 100 &&
+        incoming().governorate is string && incoming().governorate.size() >= 2 && incoming().governorate.size() <= 50 &&
+        incoming().academicYear is string && incoming().academicYear.size() >= 4 && incoming().academicYear.size() <= 20 &&
+        incoming().activePrincipalCount == 1 &&
+        incoming().version == 1 &&
+        incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+        incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+        incoming().keys().hasAll(['schoolId', 'name', 'governorate', 'academicYear', 'createdByUid', 'activePrincipalCount', 'version', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['schoolId', 'name', 'governorate', 'academicYear', 'createdByUid', 'activePrincipalCount', 'version', 'createdAt', 'updatedAt']) &&
+        getAfter(memberPath(schoolId, request.auth.uid)).data.uid == request.auth.uid &&
+        getAfter(memberPath(schoolId, request.auth.uid)).data.schoolId == schoolId &&
+        getAfter(memberPath(schoolId, request.auth.uid)).data.role == 'PRINCIPAL' &&
+        getAfter(memberPath(schoolId, request.auth.uid)).data.isActive == true &&
+        getAfter(globalMembershipPath(request.auth.uid)).data.schoolId == schoolId &&
+        getAfter(globalMembershipPath(request.auth.uid)).data.role == 'PRINCIPAL' &&
+        getAfter(globalMembershipPath(request.auth.uid)).data.isActive == true;
+
+      // Action-based update: (A) School settings OR (B) Atomic Principal-count governance update
+      allow update: if isValidId(schoolId) &&
+        isValidVersionBump(incoming(), existing()) &&
+        incoming().createdByUid == existing().createdByUid &&
+        (canUpdateSchoolSettings(schoolId) || canUpdateSchoolGovernance(schoolId));
+
+      allow delete: if false;
+
+      // --- 2a) School Members (/schools/{schoolId}/members/{uid}) ---
+      match /members/{uid} {
+        allow get, list: if hasAnyRole(schoolId, ['PRINCIPAL', 'VICE_PRINCIPAL', 'TECH_ADMIN']) ||
+          (isActiveMember(schoolId) && request.auth.uid == uid);
+
+        allow create: if isSignedIn() &&
+          isValidId(uid) &&
+          request.auth.uid == uid &&
+          !exists(memberPath(schoolId, uid)) &&
+          incoming().uid == uid &&
+          incoming().schoolId == schoolId &&
+          incoming().isActive == true &&
+          isValidRole(incoming().role) &&
+          incoming().version == 1 &&
+          areValidAssignedClasses(schoolId, incoming().assignedClassIds) &&
+          areValidAssignedSubjects(schoolId, incoming().assignedSubjects) &&
+          incoming().joinedAt is timestamp && incoming().joinedAt <= request.time &&
+          incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+          getAfter(globalMembershipPath(uid)).data.schoolId == schoolId &&
+          getAfter(globalMembershipPath(uid)).data.role == incoming().role &&
+          getAfter(globalMembershipPath(uid)).data.isActive == true &&
+          getAfter(globalMembershipPath(uid)).data.version == 1 &&
+          (
+            // Bootstrap branch: first PRINCIPAL created with new school
+            (
+              incoming().role == 'PRINCIPAL' &&
+              !exists(schoolPath(schoolId)) &&
+              getAfter(schoolPath(schoolId)).data.createdByUid == uid &&
+              getAfter(schoolPath(schoolId)).data.activePrincipalCount == 1
+            ) ||
+            // Invite branch: single-use email-bound non-PRINCIPAL invite consumed atomically
+            (
+              incoming().role != 'PRINCIPAL' &&
+              isValidNonPrincipalRole(incoming().role) &&
+              incoming().inviteCode is string && isValidId(incoming().inviteCode) &&
+              get(invitePath(schoolId, incoming().inviteCode)).data.used == false &&
+              get(invitePath(schoolId, incoming().inviteCode)).data.expiresAt > request.time &&
+              get(invitePath(schoolId, incoming().inviteCode)).data.targetEmail == request.auth.token.email &&
+              incoming().role == get(invitePath(schoolId, incoming().inviteCode)).data.assignedRole &&
+              incoming().assignedClassIds == get(invitePath(schoolId, incoming().inviteCode)).data.assignedClassIds &&
+              incoming().assignedSubjects == get(invitePath(schoolId, incoming().inviteCode)).data.assignedSubjects &&
+              getAfter(invitePath(schoolId, incoming().inviteCode)).data.used == true &&
+              getAfter(invitePath(schoolId, incoming().inviteCode)).data.usedByUid == uid
+            )
+          );
+
+        allow update: if isValidId(uid) &&
+          (isPrincipal(schoolId) ||
+            (hasActiveTechDelegation(schoolId, 'members_support') &&
+             existing().role != 'PRINCIPAL' &&
+             incoming().role == existing().role &&
+             incoming().assignedClassIds == existing().assignedClassIds &&
+             incoming().assignedSubjects == existing().assignedSubjects)) &&
+          incoming().uid == existing().uid &&
+          incoming().schoolId == existing().schoolId &&
+          incoming().joinedAt == existing().joinedAt &&
+          isValidRole(incoming().role) &&
+          incoming().isActive is bool &&
+          areValidAssignedClasses(schoolId, incoming().assignedClassIds) &&
+          areValidAssignedSubjects(schoolId, incoming().assignedSubjects) &&
+          incoming().version is int && existing().version is int &&
+          incoming().version == existing().version + 1 &&
+          incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['role', 'isActive', 'assignedClassIds', 'assignedSubjects', 'version', 'updatedAt', 'lastAuditId']) &&
+          isSyncedMemberUpdate(schoolId, uid) &&
+          hasMatchingAuditLog(schoolId, 'members', uid, incoming().lastAuditId, ['UPDATE', 'REVOKE', 'DELEGATED_UPDATE']);
+
+        allow delete: if false;
+      }
+
+      // --- 2b) Invites (/schools/{schoolId}/invites/{inviteCode}) ---
+      // Invites can ONLY assign non-PRINCIPAL roles so activePrincipalCount never drifts on invite acceptance.
+      match /invites/{inviteCode} {
+        allow get: if isSignedIn() && (isPrincipal(schoolId) || existing().targetEmail == request.auth.token.email);
+        allow list: if isPrincipal(schoolId);
+
+        allow create: if isPrincipal(schoolId) &&
+          isValidId(inviteCode) &&
+          incoming().schoolId == schoolId &&
+          isValidNonPrincipalRole(incoming().assignedRole) &&
+          incoming().targetEmail is string && incoming().targetEmail.size() >= 5 && incoming().targetEmail.size() <= 120 &&
+          areValidAssignedClasses(schoolId, incoming().assignedClassIds) &&
+          areValidAssignedSubjects(schoolId, incoming().assignedSubjects) &&
+          incoming().used == false &&
+          incoming().createdByUid == request.auth.uid &&
+          incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+          incoming().expiresAt is timestamp && incoming().expiresAt > request.time &&
+          hasMatchingAuditLog(schoolId, 'invites', inviteCode, incoming().lastAuditId, ['CREATE']);
+
+        // Single-use atomic consumption with email + expiry + member creation checks
+        allow update: if isSignedIn() &&
+          existing().used == false &&
+          existing().assignedRole != 'PRINCIPAL' &&
+          existing().targetEmail == request.auth.token.email &&
+          existing().expiresAt > request.time &&
+          incoming().used == true &&
+          incoming().usedByUid == request.auth.uid &&
+          incoming().usedAt is timestamp && incoming().usedAt <= request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['used', 'usedByUid', 'usedAt']) &&
+          getAfter(memberPath(schoolId, request.auth.uid)).data.uid == request.auth.uid &&
+          getAfter(memberPath(schoolId, request.auth.uid)).data.schoolId == schoolId;
+
+        allow delete: if hasDeleteAuditLog(schoolId, 'invites', inviteCode);
+      }
+
+      // --- 2c) Tech Admin Scoped & Time-Bounded Delegations ---
+      match /tech_delegations/{techUid} {
+        allow get: if isPrincipal(schoolId) || (isTechAdmin(schoolId) && request.auth.uid == techUid);
+        allow list: if isPrincipal(schoolId);
+
+        allow create, update: if isPrincipal(schoolId) &&
+          isValidId(techUid) &&
+          techUid != request.auth.uid &&
+          get(memberPath(schoolId, techUid)).data.role == 'TECH_ADMIN' &&
+          get(memberPath(schoolId, techUid)).data.isActive == true &&
+          incoming().schoolId == schoolId &&
+          incoming().techUid == techUid &&
+          incoming().grantedByUid == request.auth.uid &&
+          incoming().active is bool &&
+          incoming().startsAt is timestamp && incoming().startsAt <= request.time &&
+          incoming().expiresAt is timestamp && incoming().expiresAt > incoming().startsAt &&
+          incoming().allowedScopes is list && incoming().allowedScopes.size() >= 1 && incoming().allowedScopes.size() <= 4 &&
+          // Explicitly excludes financial and academic grade scopes
+          incoming().allowedScopes.hasOnly(['school_settings', 'audit_logs', 'digital_office_templates', 'classes', 'members_support']) &&
+          incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+          hasMatchingAuditLog(schoolId, 'tech_delegations', techUid, incoming().lastAuditId, ['DELEGATE', 'REVOKE']);
+
+        allow delete: if hasDeleteAuditLog(schoolId, 'tech_delegations', techUid);
+      }
+
+      // --- 2c-bis) School Academic Catalog (/schools/{schoolId}/settings/academic_catalog) ---
+      // Canonical classMap & subjectMap validated against actual classes in this school
+      match /settings/academic_catalog {
+        allow get: if isActiveMember(schoolId);
+        allow list: if false;
+
+        allow create: if hasAnyRole(schoolId, ['PRINCIPAL', 'VICE_PRINCIPAL', 'ADMIN_STAFF']) &&
+          incoming().schoolId == schoolId &&
+          incoming().classMap is map && incoming().classMap.size() == 0 &&
+          incoming().subjectMap is map && incoming().subjectMap.size() == 0 &&
+          incoming().version == 1 &&
+          incoming().updatedByUid == request.auth.uid &&
+          incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+          hasMatchingAuditLog(schoolId, 'settings', 'academic_catalog', incoming().lastAuditId, ['CREATE']);
+
+        allow update: if hasAnyRole(schoolId, ['PRINCIPAL', 'VICE_PRINCIPAL', 'ADMIN_STAFF']) &&
+          incoming().schoolId == schoolId &&
+          incoming().version is int && existing().version is int &&
+          incoming().version == existing().version + 1 &&
+          incoming().updatedByUid == request.auth.uid &&
+          incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+          incoming().classMap is map && incoming().classMap.size() <= 100 &&
+          incoming().subjectMap is map && incoming().subjectMap.size() <= 50 &&
+          (
+            incoming().classMap.diff(existing().classMap).addedKeys().size() == 0 ||
+            (
+              incoming().classMap.diff(existing().classMap).addedKeys().size() == 1 &&
+              incoming().lastAddedClassId is string &&
+              isValidId(incoming().lastAddedClassId) &&
+              incoming().classMap.diff(existing().classMap).addedKeys().hasOnly([incoming().lastAddedClassId]) &&
+              incoming().classMap[incoming().lastAddedClassId] == true &&
+              existsAfter(classPath(schoolId, incoming().lastAddedClassId))
+            )
+          ) &&
+          (
+            incoming().subjectMap.diff(existing().subjectMap).addedKeys().size() == 0 ||
+            (
+              incoming().subjectMap.diff(existing().subjectMap).addedKeys().size() == 1 &&
+              incoming().lastAddedSubject is string &&
+              incoming().lastAddedSubject.size() >= 1 && incoming().lastAddedSubject.size() <= 50 &&
+              incoming().subjectMap.diff(existing().subjectMap).addedKeys().hasOnly([incoming().lastAddedSubject]) &&
+              incoming().subjectMap[incoming().lastAddedSubject] == true
+            )
+          ) &&
+          hasMatchingAuditLog(schoolId, 'settings', 'academic_catalog', incoming().lastAuditId, ['UPDATE']);
+
+        allow delete: if false;
+      }
+
+      // --- 2d) Students (/schools/{schoolId}/students/{studentId}) ---
+      // Strictly NO ACCOUNTANT read/write access (Accountant uses minimal student_billing_profiles instead)
+      match /students/{studentId} {
+        allow get, list: if hasAnyRole(schoolId, ['PRINCIPAL', 'VICE_PRINCIPAL', 'ADMIN_STAFF']) ||
+          (isTeacher(schoolId) && resource.data.classId in activeMemberDoc(schoolId).data.assignedClassIds);
+
+        allow create: if hasAnyRole(schoolId, ['PRINCIPAL', 'VICE_PRINCIPAL', 'ADMIN_STAFF']) &&
+          isValidId(studentId) &&
+          incoming().schoolId == schoolId &&
+          incoming().classId is string && isValidId(incoming().classId) &&
+          incoming().fullName is string && incoming().fullName.size() >= 2 && incoming().fullName.size() <= 100 &&
+          incoming().status in ['ACTIVE', 'ARCHIVED'] &&
+          incoming().version == 1 &&
+          incoming().updatedByUid == request.auth.uid &&
+          incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+          incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+          hasMatchingAuditLog(schoolId, 'students', studentId, incoming().lastAuditId, ['CREATE']);
+
+        allow update: if hasAnyRole(schoolId, ['PRINCIPAL', 'VICE_PRINCIPAL', 'ADMIN_STAFF']) &&
+          isValidVersionBump(incoming(), existing()) &&
+          incoming().classId is string && isValidId(incoming().classId) &&
+          incoming().fullName is string && incoming().fullName.size() >= 2 && incoming().fullName.size() <= 100 &&
+          incoming().status in ['ACTIVE', 'ARCHIVED'] &&
+          incoming().updatedByUid == request.auth.uid &&
+          hasMatchingAuditLog(schoolId, 'students', studentId, incoming().lastAuditId, ['UPDATE', 'ARCHIVE', 'RESOLVE_CONFLICT']);
+
+        allow delete: if hasDeleteAuditLog(schoolId, 'students', studentId);
+      }
+
+      // --- 2d-bis) Minimal Student Billing Profiles (/schools/{schoolId}/student_billing_profiles/{studentId}) ---
+      // Purpose-limited projection for Accountant: NO PII, NO personal notes, NO grades, NO attendance
+      match /student_billing_profiles/{studentId} {
+        allow get, list: if hasAnyRole(schoolId, ['PRINCIPAL', 'VICE_PRINCIPAL', 'ADMIN_STAFF', 'ACCOUNTANT']);
+
+        allow create: if hasAnyRole(schoolId, ['PRINCIPAL', 'ADMIN_STAFF', 'ACCOUNTANT']) &&
+          isValidId(studentId) &&
+          incoming().schoolId == schoolId &&
+          incoming().studentId == studentId &&
+          incoming().displayName is string && incoming().displayName.size() >= 2 && incoming().displayName.size() <= 100 &&
+          incoming().gradeLabel is string && incoming().gradeLabel.size() >= 1 && incoming().gradeLabel.size() <= 40 &&
+          incoming().feeStatus in ['PAID', 'PARTIAL', 'UNPAID', 'EXEMPT'] &&
+          incoming().balanceIqd is number && incoming().balanceIqd >= 0 &&
+          incoming().version == 1 &&
+          incoming().updatedByUid == request.auth.uid &&
+          incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+          incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+          incoming().keys().hasAll(['schoolId', 'studentId', 'displayName', 'gradeLabel', 'feeStatus', 'balanceIqd', 'version', 'updatedByUid', 'lastAuditId', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['schoolId', 'studentId', 'displayName', 'gradeLabel', 'feeStatus', 'balanceIqd', 'version', 'updatedByUid', 'lastAuditId', 'createdAt', 'updatedAt']) &&
+          hasMatchingAuditLog(schoolId, 'student_billing_profiles', studentId, incoming().lastAuditId, ['CREATE']);
+
+        allow update: if hasAnyRole(schoolId, ['PRINCIPAL', 'ADMIN_STAFF', 'ACCOUNTANT']) &&
+          isValidVersionBump(incoming(), existing()) &&
+          incoming().studentId == existing().studentId &&
+          incoming().displayName is string && incoming().displayName.size() >= 2 && incoming().displayName.size() <= 100 &&
+          incoming().gradeLabel is string && incoming().gradeLabel.size() >= 1 && incoming().gradeLabel.size() <= 40 &&
+          incoming().feeStatus in ['PAID', 'PARTIAL', 'UNPAID', 'EXEMPT'] &&
+          incoming().balanceIqd is number && incoming().balanceIqd >= 0 &&
+          incoming().updatedByUid == request.auth.uid &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'gradeLabel', 'feeStatus', 'balanceIqd', 'version', 'updatedByUid', 'lastAuditId', 'updatedAt']) &&
+          hasMatchingAuditLog(schoolId, 'student_billing_profiles', studentId, incoming().lastAuditId, ['UPDATE', 'RESOLVE_CONFLICT']);
+
+        allow delete: if false;
+      }
+
+      // --- 2e) Classes (/schools/{schoolId}/classes/{classId}) ---
+      match /classes/{classId} {
+        allow get, list: if hasAnyRole(schoolId, ['PRINCIPAL', 'VICE_PRINCIPAL', 'ADMIN_STAFF']) ||
+          (isTeacher(schoolId) && resource.data.classId in activeMemberDoc(schoolId).data.assignedClassIds) ||
+          hasActiveTechDelegation(schoolId, 'classes');
+
+        allow create: if hasAnyRole(schoolId, ['PRINCIPAL', 'VICE_PRINCIPAL', 'ADMIN_STAFF']) &&
+          isValidId(classId) &&
+          incoming().schoolId == schoolId &&
+          incoming().classId == classId &&
+          incoming().gradeName is string && incoming().gradeName.size() >= 1 && incoming().gradeName.size() <= 40 &&
+          incoming().sectionName is string && incoming().sectionName.size() >= 1 && incoming().sectionName.size() <= 20 &&
+          incoming().version == 1 &&
+          incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+          incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+          getAfter(catalogPath(schoolId)).data.classMap[classId] == true &&
+          hasMatchingAuditLog(schoolId, 'classes', classId, incoming().lastAuditId, ['CREATE']);
+
+        allow update: if hasAnyRole(schoolId, ['PRINCIPAL', 'VICE_PRINCIPAL', 'ADMIN_STAFF']) &&
+          isValidVersionBump(incoming(), existing()) &&
+          incoming().classId == existing().classId &&
+          hasMatchingAuditLog(schoolId, 'classes', classId, incoming().lastAuditId, ['UPDATE', 'RESOLVE_CONFLICT']);
+
+        allow delete: if hasDeleteAuditLog(schoolId, 'classes', classId);
+      }
+
+      // --- 2f) Attendance (/schools/{schoolId}/attendance/{attId}) ---
+      match /attendance/{attId} {
+        allow get, list: if hasAnyRole(schoolId, ['PRINCIPAL', 'VICE_PRINCIPAL', 'ADMIN_STAFF']) ||
+          (isTeacher(schoolId) && resource.data.classId in activeMemberDoc(schoolId).data.assignedClassIds);
+
+        allow create: if (hasAnyRole(schoolId, ['PRINCIPAL', 'VICE_PRINCIPAL', 'ADMIN_STAFF']) ||
+            (isTeacher(schoolId) && incoming().classId in activeMemberDoc(schoolId).data.assignedClassIds)) &&
+          isValidId(attId) &&
+          incoming().schoolId == schoolId &&
+          incoming().classId is string && isValidId(incoming().classId) &&
+          incoming().studentId is string && isValidId(incoming().studentId) &&
+          incoming().recordedByUid == request.auth.uid &&
+          incoming().state in ['PRESENT', 'ABSENT', 'EXCUSED', 'LATE'] &&
+          incoming().version == 1 &&
+          incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+          incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+          hasMatchingAuditLog(schoolId, 'attendance', attId, incoming().lastAuditId, ['CREATE']);
+
+        allow update: if (hasAnyRole(schoolId, ['PRINCIPAL', 'VICE_PRINCIPAL', 'ADMIN_STAFF']) ||
+            (isTeacher(schoolId) &&
+             existing().classId in activeMemberDoc(schoolId).data.assignedClassIds &&
+             incoming().classId == existing().classId)) &&
+          isValidVersionBump(incoming(), existing()) &&
+          incoming().studentId == existing().studentId &&
+          incoming().recordedByUid == request.auth.uid &&
+          incoming().state in ['PRESENT', 'ABSENT', 'EXCUSED', 'LATE'] &&
+          hasMatchingAuditLog(schoolId, 'attendance', attId, incoming().lastAuditId, ['UPDATE', 'RESOLVE_CONFLICT']);
+
+        allow delete: if hasDeleteAuditLog(schoolId, 'attendance', attId);
+      }
+
+      // --- 2g) Grades (/schools/{schoolId}/grades/{gradeId}) ---
+      match /grades/{gradeId} {
+        allow get, list: if hasAnyRole(schoolId, ['PRINCIPAL', 'VICE_PRINCIPAL']) ||
+          (isTeacher(schoolId) &&
+           resource.data.teacherUid == request.auth.uid &&
+           resource.data.classId in activeMemberDoc(schoolId).data.assignedClassIds &&
+           resource.data.subject in activeMemberDoc(schoolId).data.assignedSubjects);
+
+        allow create: if (isPrincipal(schoolId) ||
+            (isTeacher(schoolId) &&
+             incoming().teacherUid == request.auth.uid &&
+             incoming().classId in activeMemberDoc(schoolId).data.assignedClassIds &&
+             incoming().subject in activeMemberDoc(schoolId).data.assignedSubjects)) &&
+          isValidId(gradeId) &&
+          incoming().schoolId == schoolId &&
+          incoming().studentId is string && isValidId(incoming().studentId) &&
+          incoming().classId is string && isValidId(incoming().classId) &&
+          incoming().subject is string && incoming().subject.size() >= 1 && incoming().subject.size() <= 50 &&
+          incoming().score is number && incoming().score >= 0 && incoming().score <= 100 &&
+          incoming().isApproved == false &&
+          incoming().version == 1 &&
+          incoming().updatedByUid == request.auth.uid &&
+          incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+          incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+          hasMatchingAuditLog(schoolId, 'grades', gradeId, incoming().lastAuditId, ['CREATE']);
+
+        allow update: if (
+            isPrincipal(schoolId) ||
+            (isTeacher(schoolId) &&
+             existing().isApproved == false &&
+             incoming().isApproved == false &&
+             existing().teacherUid == request.auth.uid &&
+             incoming().teacherUid == existing().teacherUid &&
+             incoming().classId == existing().classId &&
+             incoming().subject == existing().subject &&
+             existing().classId in activeMemberDoc(schoolId).data.assignedClassIds &&
+             existing().subject in activeMemberDoc(schoolId).data.assignedSubjects) ||
+            (isVicePrincipal(schoolId) &&
+             incoming().diff(existing()).affectedKeys().hasOnly(['reviewNote', 'version', 'updatedAt', 'updatedByUid', 'lastAuditId']))
+          ) &&
+          isValidVersionBump(incoming(), existing()) &&
+          incoming().studentId == existing().studentId &&
+          incoming().score is number && incoming().score >= 0 && incoming().score <= 100 &&
+          incoming().updatedByUid == request.auth.uid &&
+          hasMatchingAuditLog(schoolId, 'grades', gradeId, incoming().lastAuditId, ['UPDATE', 'APPROVE', 'RESOLVE_CONFLICT']);
+
+        allow delete: if hasDeleteAuditLog(schoolId, 'grades', gradeId);
+      }
+
+      // --- 2h) Finance Records (/schools/{schoolId}/finance_records/{txId}) ---
+      match /finance_records/{txId} {
+        allow get, list: if hasAnyRole(schoolId, ['PRINCIPAL', 'VICE_PRINCIPAL', 'ACCOUNTANT']);
+
+        allow create: if isAccountant(schoolId) &&
+          isValidId(txId) &&
+          incoming().schoolId == schoolId &&
+          incoming().amountIqd is number && incoming().amountIqd > 0 &&
+          incoming().type in ['INCOME', 'EXPENSE'] &&
+          incoming().isApproved == false &&
+          incoming().createdByUid == request.auth.uid &&
+          incoming().version == 1 &&
+          incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+          incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+          hasMatchingAuditLog(schoolId, 'finance_records', txId, incoming().lastAuditId, ['CREATE']);
+
+        allow update: if (
+            (isAccountant(schoolId) && existing().isApproved == false && incoming().isApproved == false) ||
+            (isPrincipal(schoolId) && incoming().diff(existing()).affectedKeys().hasOnly(['isApproved', 'approvedByUid', 'version', 'updatedAt', 'lastAuditId']))
+          ) &&
+          isValidVersionBump(incoming(), existing()) &&
+          incoming().amountIqd is number && incoming().amountIqd > 0 &&
+          hasMatchingAuditLog(schoolId, 'finance_records', txId, incoming().lastAuditId, ['UPDATE', 'APPROVE', 'RESOLVE_CONFLICT']);
+
+        allow delete: if false; // Financial ledger entries are immutable; use reversing entries
+      }
+
+      // --- 2i) Digital Office Phase-1 (/schools/{schoolId}/digital_office_docs/{docId}) ---
+      match /digital_office_docs/{docId} {
+        allow get, list: if hasAnyRole(schoolId, ['PRINCIPAL', 'VICE_PRINCIPAL', 'ADMIN_STAFF']) ||
+          (isAccountant(schoolId) && resource.data.category == 'FINANCE') ||
+          (isTeacher(schoolId) && resource.data.isCircular == true) ||
+          (hasActiveTechDelegation(schoolId, 'digital_office_templates') && resource.data.docType == 'TEMPLATE');
+
+        allow create: if (
+            hasAnyRole(schoolId, ['PRINCIPAL', 'VICE_PRINCIPAL', 'ADMIN_STAFF']) ||
+            (isAccountant(schoolId) && incoming().category == 'FINANCE') ||
+            (hasActiveTechDelegation(schoolId, 'digital_office_templates') && incoming().docType == 'TEMPLATE')
+          ) &&
+          isValidId(docId) &&
+          incoming().schoolId == schoolId &&
+          incoming().docType in ['OUTGOING', 'INCOMING', 'TEMPLATE', 'ARCHIVE'] &&
+          incoming().title is string && incoming().title.size() >= 2 && incoming().title.size() <= 150 &&
+          incoming().createdByUid == request.auth.uid &&
+          incoming().version == 1 &&
+          incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+          incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+          hasMatchingAuditLog(schoolId, 'digital_office_docs', docId, incoming().lastAuditId, ['CREATE']);
+
+        allow update: if (
+            hasAnyRole(schoolId, ['PRINCIPAL', 'VICE_PRINCIPAL', 'ADMIN_STAFF']) ||
+            (hasActiveTechDelegation(schoolId, 'digital_office_templates') && existing().docType == 'TEMPLATE' && incoming().docType == 'TEMPLATE')
+          ) &&
+          isValidVersionBump(incoming(), existing()) &&
+          incoming().createdByUid == existing().createdByUid &&
+          hasMatchingAuditLog(schoolId, 'digital_office_docs', docId, incoming().lastAuditId, ['UPDATE', 'ARCHIVE', 'APPROVE', 'RESOLVE_CONFLICT']);
+
+        allow delete: if hasDeleteAuditLog(schoolId, 'digital_office_docs', docId);
+      }
+
+      // --- 2j) School-Isolated Notifications (/schools/{schoolId}/notifications/{notifId}) ---
+      match /notifications/{notifId} {
+        allow get, list: if isActiveMember(schoolId);
+        allow create: if hasAnyRole(schoolId, ['PRINCIPAL', 'VICE_PRINCIPAL', 'ADMIN_STAFF', 'ACCOUNTANT', 'TECH_ADMIN']) &&
+          isValidId(notifId) &&
+          incoming().schoolId == schoolId &&
+          incoming().title is string && incoming().title.size() >= 2 && incoming().title.size() <= 120 &&
+          incoming().body is string && incoming().body.size() >= 2 && incoming().body.size() <= 500 &&
+          incoming().createdAt is timestamp && incoming().createdAt <= request.time;
+        allow update: if false;
+        allow delete: if hasDeleteAuditLog(schoolId, 'notifications', notifId);
+      }
+
+      // --- 2j-bis) Academic Calendar & Timetable (/schools/{schoolId}/calendar_events/{eventId}) ---
+      match /calendar_events/{eventId} {
+        allow get, list: if isActiveMember(schoolId);
+
+        allow create: if (
+            hasAnyRole(schoolId, ['PRINCIPAL', 'VICE_PRINCIPAL', 'ADMIN_STAFF']) ||
+            (isTeacher(schoolId) &&
+             incoming().eventType == 'CLASS_SESSION' &&
+             incoming().classId in activeMemberDoc(schoolId).data.assignedClassIds)
+          ) &&
+          isValidId(eventId) &&
+          incoming().schoolId == schoolId &&
+          incoming().title is string && incoming().title.size() >= 2 && incoming().title.size() <= 140 &&
+          incoming().eventType in ['ACADEMIC_EVENT', 'EXAM', 'HOLIDAY', 'CLASS_SESSION', 'MEETING'] &&
+          incoming().dateIso is string && incoming().dateIso.size() >= 8 && incoming().dateIso.size() <= 32 &&
+          incoming().timeSlot is string && incoming().timeSlot.size() >= 1 && incoming().timeSlot.size() <= 40 &&
+          incoming().classId is string && (incoming().classId == 'ALL' || isValidId(incoming().classId)) &&
+          incoming().createdByUid == request.auth.uid &&
+          incoming().version == 1 &&
+          incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+          incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+          hasMatchingAuditLog(schoolId, 'calendar_events', eventId, incoming().lastAuditId, ['CREATE']);
+
+        allow update: if (
+            hasAnyRole(schoolId, ['PRINCIPAL', 'VICE_PRINCIPAL', 'ADMIN_STAFF']) ||
+            (isTeacher(schoolId) &&
+             existing().createdByUid == request.auth.uid &&
+             existing().classId in activeMemberDoc(schoolId).data.assignedClassIds &&
+             incoming().classId == existing().classId)
+          ) &&
+          isValidVersionBump(incoming(), existing()) &&
+          incoming().createdByUid == existing().createdByUid &&
+          incoming().title is string && incoming().title.size() >= 2 && incoming().title.size() <= 140 &&
+          incoming().eventType in ['ACADEMIC_EVENT', 'EXAM', 'HOLIDAY', 'CLASS_SESSION', 'MEETING'] &&
+          hasMatchingAuditLog(schoolId, 'calendar_events', eventId, incoming().lastAuditId, ['UPDATE', 'RESOLVE_CONFLICT']);
+
+        allow delete: if hasDeleteAuditLog(schoolId, 'calendar_events', eventId);
+      }
+
+      // --- 2j-ter) Educational Content & Lessons (/schools/{schoolId}/edu_materials/{itemId}) ---
+      match /edu_materials/{itemId} {
+        allow get, list: if hasAnyRole(schoolId, ['PRINCIPAL', 'VICE_PRINCIPAL', 'ADMIN_STAFF']) ||
+          (isTeacher(schoolId) &&
+           (resource.data.isSchoolWide == true ||
+            (resource.data.classId in activeMemberDoc(schoolId).data.assignedClassIds &&
+             resource.data.subject in activeMemberDoc(schoolId).data.assignedSubjects)));
+
+        allow create: if (
+            hasAnyRole(schoolId, ['PRINCIPAL', 'VICE_PRINCIPAL']) ||
+            (isTeacher(schoolId) &&
+             incoming().teacherUid == request.auth.uid &&
+             incoming().isSchoolWide == false &&
+             incoming().classId in activeMemberDoc(schoolId).data.assignedClassIds &&
+             incoming().subject in activeMemberDoc(schoolId).data.assignedSubjects)
+          ) &&
+          isValidId(itemId) &&
+          incoming().schoolId == schoolId &&
+          incoming().title is string && incoming().title.size() >= 2 && incoming().title.size() <= 150 &&
+          incoming().materialType in ['LESSON_PLAN', 'HOMEWORK', 'STUDY_GUIDE', 'EXAM_BANK'] &&
+          incoming().classId is string && (incoming().classId == 'ALL' || isValidId(incoming().classId)) &&
+          incoming().subject is string && incoming().subject.size() >= 1 && incoming().subject.size() <= 50 &&
+          incoming().isSchoolWide is bool &&
+          incoming().status in ['DRAFT', 'PUBLISHED', 'ARCHIVED'] &&
+          incoming().version == 1 &&
+          incoming().updatedByUid == request.auth.uid &&
+          incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+          incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+          hasMatchingAuditLog(schoolId, 'edu_materials', itemId, incoming().lastAuditId, ['CREATE']);
+
+        allow update: if (
+            hasAnyRole(schoolId, ['PRINCIPAL', 'VICE_PRINCIPAL']) ||
+            (isTeacher(schoolId) &&
+             existing().teacherUid == request.auth.uid &&
+             incoming().teacherUid == existing().teacherUid &&
+             existing().classId in activeMemberDoc(schoolId).data.assignedClassIds &&
+             existing().subject in activeMemberDoc(schoolId).data.assignedSubjects &&
+             incoming().classId == existing().classId &&
+             incoming().subject == existing().subject &&
+             incoming().isSchoolWide == false)
+          ) &&
+          isValidVersionBump(incoming(), existing()) &&
+          incoming().status in ['DRAFT', 'PUBLISHED', 'ARCHIVED'] &&
+          incoming().updatedByUid == request.auth.uid &&
+          hasMatchingAuditLog(schoolId, 'edu_materials', itemId, incoming().lastAuditId, ['UPDATE', 'ARCHIVE', 'RESOLVE_CONFLICT']);
+
+        allow delete: if hasDeleteAuditLog(schoolId, 'edu_materials', itemId);
+      }
+
+      // --- 2k) Audit Logs (/schools/{schoolId}/audit_logs/{logId}) ---
+      // Append-Only AND tightly coupled to actual target document mutations via getAfter/existsAfter
+      function isValidDeleteAudit(schoolId, logId) {
+        let target = get(targetDocPath(schoolId, incoming().targetCollection, incoming().targetId));
+        return incoming().outcome == 'SUCCESS' &&
+          incoming().actionType == 'DELETE' &&
+          incoming().targetCollection in ['invites', 'tech_delegations', 'students', 'classes', 'attendance', 'grades', 'digital_office_docs', 'notifications', 'calendar_events', 'edu_materials'] &&
+          isPrincipal(schoolId) &&
+          target != null &&
+          logId == deleteAuditId(incoming().targetCollection, incoming().targetId, target.data) &&
+          !existsAfter(targetDocPath(schoolId, incoming().targetCollection, incoming().targetId));
+      }
+
+      match /audit_logs/{logId} {
+        allow get, list: if hasAnyRole(schoolId, ['PRINCIPAL', 'VICE_PRINCIPAL']) ||
+          hasActiveTechDelegation(schoolId, 'audit_logs') ||
+          (isAccountant(schoolId) && resource.data.targetCollection in ['finance_records', 'student_billing_profiles']) ||
+          (isAdminStaff(schoolId) && resource.data.targetCollection in ['students', 'classes', 'digital_office_docs', 'student_billing_profiles', 'settings', 'calendar_events']) ||
+          (isTeacher(schoolId) && resource.data.actorUid == request.auth.uid);
+
+        allow create: if isActiveMember(schoolId) &&
+          isValidId(logId) &&
+          incoming().schoolId == schoolId &&
+          incoming().actorUid == request.auth.uid &&
+          incoming().actorRole == activeMemberDoc(schoolId).data.role &&
+          incoming().targetCollection in ['schools', 'members', 'invites', 'tech_delegations', 'settings', 'students', 'student_billing_profiles', 'classes', 'attendance', 'grades', 'finance_records', 'digital_office_docs', 'notifications', 'calendar_events', 'edu_materials'] &&
+          isValidId(incoming().targetId) &&
+          incoming().summary is string && incoming().summary.size() >= 3 && incoming().summary.size() <= 300 &&
+          incoming().timestamp is timestamp && incoming().timestamp <= request.time &&
+          incoming().keys().hasAll(['schoolId', 'actorUid', 'actorRole', 'actionType', 'targetCollection', 'targetId', 'outcome', 'summary', 'timestamp']) &&
+          incoming().keys().hasOnly(['schoolId', 'actorUid', 'actorName', 'actorRole', 'actionType', 'targetCollection', 'targetId', 'outcome', 'expectedVersion', 'summary', 'timestamp']) &&
+          (
+            // Case 1: SUCCESS / RESOLVE_CONFLICT tied to actual CREATE/UPDATE/DELEGATE write in same batch
+            (
+              incoming().outcome in ['SUCCESS', 'CONFLICT'] &&
+              incoming().actionType in ['CREATE', 'UPDATE', 'ARCHIVE', 'APPROVE', 'RESOLVE_CONFLICT', 'DELEGATE', 'REVOKE', 'DELEGATED_UPDATE'] &&
+              getAfter(targetDocPath(schoolId, incoming().targetCollection, incoming().targetId)).data.lastAuditId == logId
+            ) ||
+            // Case 2: DELETE tied to real Principal deletion in same batch + deterministic ID
+            isValidDeleteAudit(schoolId, logId) ||
+            // Case 3: CONFLICT_DETECTED verified against server version > expectedVersion
+            (
+              incoming().outcome == 'CONFLICT' &&
+              incoming().actionType == 'CONFLICT_DETECTED' &&
+              incoming().expectedVersion is int &&
+              get(targetDocPath(schoolId, incoming().targetCollection, incoming().targetId)).data.version > incoming().expectedVersion
+            )
+          );
+
+        allow update, delete: if false;
+      }
+    }
+  }
+}

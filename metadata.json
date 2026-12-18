@@ -1,0 +1,6 @@
+{
+  "name": "Iraqi School",
+  "description": "Multi-tenant Iraqi school platform with role-based access control, atomic audit logging, and offline-first sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
