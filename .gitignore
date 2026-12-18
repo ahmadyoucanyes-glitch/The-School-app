@@ -19,4 +19,7 @@ debug.keystore
 .android-preview/
 *-debug.log
 .build-outputs/
-
+debug.keystore.base64
+app/google-services.json
+app/src/main/res/values/firebase_applet_config.xml
+firebase.json
